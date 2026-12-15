@@ -13,7 +13,7 @@ incdir = include_directories(
 )
 
 shared_module('dctfilter',
-    files('DCTFilter/DCTFilter.cpp'),
+    files('src/dctfilter.cpp'),
     dependencies: dependency('fftw3f'),
     gnu_symbol_visibility: 'hidden',
     include_directories: incdir,
