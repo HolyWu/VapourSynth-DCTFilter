@@ -8,7 +8,11 @@ project('DCTFilter', 'cpp',
 
 py = import('python').find_installation(pure: false)
 
+version = meson.project_version().split('.')
+
 add_project_arguments(
+    '-DDCTFILTER_VERSION_MAJOR=@0@'.format(version[0].to_int()),
+    '-DDCTFILTER_VERSION_MINOR=@0@'.format(version.get(1, '0').to_int()),
     '-I' + run_command(py, '-c', 'import vapoursynth as vs; print(vs.get_include())', check: true).stdout().strip(),
     language: 'cpp',
 )
