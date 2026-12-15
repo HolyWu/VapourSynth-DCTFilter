@@ -63,14 +63,14 @@ jobs:
 
     - uses: msys2/setup-msys2@v2
       with:
-        msystem: UCRT64
+        msystem: CLANG64
         update: true
-        install: >-
-          mingw-w64-ucrt-x86_64-fftw
-          mingw-w64-ucrt-x86_64-git
-          mingw-w64-ucrt-x86_64-ninja
-          mingw-w64-ucrt-x86_64-toolchain
-          mingw-w64-ucrt-x86_64-uv
+        pacboy: >-
+          fftw:p
+          git:p
+          ninja:p
+          toolchain:p
+          uv:p
 
     - name: Build
       run: |
