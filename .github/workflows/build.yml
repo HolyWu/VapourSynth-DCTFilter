@@ -37,6 +37,7 @@ jobs:
           fi
         CIBW_BEFORE_ALL_MACOS: >
           brew install fftw
+        CIBW_TEST_COMMAND: python -c "import vapoursynth as vs; vs.core.dctf"
       with:
         output-dir: dist
         extras: uv
@@ -78,6 +79,12 @@ jobs:
     - name: Fix tag
       run: |
         uvx wheel tags --remove --python-tag py3 --abi-tag none dist/*.whl
+
+    - name: Test
+      run: |
+        uv venv
+        uv pip install dist/*.whl
+        .venv/Scripts/python -c "import vapoursynth as vs; vs.core.dctf"
 
     - uses: actions/upload-artifact@v7
       with:
