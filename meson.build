@@ -2,7 +2,7 @@ project('DCTFilter', 'cpp',
     default_options: ['buildtype=release', 'b_lto=true', 'b_ndebug=if-release', 'cpp_std=c++20'],
     license: 'MIT',
     license_files: 'LICENSE',
-    meson_version: '>=1.2.3',
+    meson_version: '>=1.6.0',
     version: '3.2',
 )
 
