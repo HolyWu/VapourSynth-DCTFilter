@@ -23,8 +23,8 @@ dependencies = ["VapourSynth>=74"]
 dynamic = ["license", "license-files", "version"]
 
 [project.urls]
-Repository = "https://github.com/HomeOfVapourSynthEvolution/VapourSynth-DCTFilter"
-Issues = "https://github.com/HomeOfVapourSynthEvolution/VapourSynth-DCTFilter/issues"
+Repository = "https://github.com/HolyWu/VapourSynth-DCTFilter"
+Issues = "https://github.com/HolyWu/VapourSynth-DCTFilter/issues"
 
 [tool.meson-python.wheel]
 exclude = ["*.dll.a"]
