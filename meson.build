@@ -22,7 +22,6 @@ add_project_arguments(
 
 shared_module('dctfilter',
     files('src/dctfilter.cpp'),
-    dependencies: dependency('fftw3f'),
     gnu_symbol_visibility: 'hidden',
     install: true,
     install_dir: py.get_install_dir() / 'vapoursynth/plugins',

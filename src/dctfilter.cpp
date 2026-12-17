@@ -24,13 +24,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <memory>
-#include <mutex>
+#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,20 +39,12 @@
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
 
-#include <fftw3.h>
-
 using namespace std::string_literals;
 
 namespace {
 
 constexpr int blockSize = 8;
 constexpr int blockArea = blockSize * blockSize;
-
-// Undoes the gain of FFTW's unnormalized DCT-II/DCT-III round trip, 2 * blockSize per dimension.
-constexpr float normalization = 1.0f / (2 * blockSize * 2 * blockSize);
-
-// New-array execution needs the SIMD alignment of the arrays the plan was made with.
-constexpr std::size_t blockAlignment = 64;
 
 using Block = std::array<float, blockArea>;
 
@@ -68,27 +60,6 @@ struct VSFree {
 
 using NodePtr = std::unique_ptr<VSNode, VSFree>;
 using FramePtr = std::unique_ptr<const VSFrame, VSFree>;
-
-// FFTW's planner isn't thread-safe.
-std::mutex& plannerMutex() noexcept {
-    static std::mutex mutex;
-    return mutex;
-}
-
-struct PlanFree {
-    void operator()(fftwf_plan plan) const noexcept {
-        const std::scoped_lock lock{plannerMutex()};
-        fftwf_destroy_plan(plan);
-    }
-};
-
-using PlanPtr = std::unique_ptr<std::remove_pointer_t<fftwf_plan>, PlanFree>;
-
-PlanPtr makePlan(fftwf_r2r_kind kind) {
-    alignas(blockAlignment) Block scratch{};
-    const std::scoped_lock lock{plannerMutex()};
-    return PlanPtr{fftwf_plan_r2r_2d(blockSize, blockSize, scratch.data(), scratch.data(), kind, kind, FFTW_PATIENT)};
-}
 
 template<typename T> requires Sample<std::remove_const_t<T>>
 struct PlaneView {
@@ -111,35 +82,39 @@ PlaneView<T> viewPlane(Byte* data, std::ptrdiff_t byteStride, int height) noexce
     return {.samples = {reinterpret_cast<T*>(data), static_cast<std::size_t>(stride * height)}, .stride = stride};
 }
 
-template<Sample T>
-T toSample(float value, int peak) noexcept {
-    if constexpr (std::integral<T>)
-        return static_cast<T>(std::clamp(static_cast<int>(value + 0.5f), 0, peak));
-    else
-        return value;
-}
-
-struct DCTFilterData;
-
-using Filter = void(const VSFrame* src, VSFrame* dst, const DCTFilterData& d, const VSAPI* vsapi) noexcept;
-
 struct DCTFilterData {
     NodePtr node;
     const VSVideoInfo* vi{};
     std::array<bool, 3> process{};
-    Block factors{};
-    PlanPtr dct;
-    PlanPtr idct;
+    Block kernel{};
     int peak{};
-    Filter* filter{};
 };
+
+// Keep this shape: returning the product or storing the sums element-wise made GCC or Clang vectorize it far worse.
+void multiply(const Block& a, const Block& b, Block& product) noexcept {
+    for (int row = 0; row < blockSize; row++) {
+        std::array<float, blockSize> sum{};
+        for (int k = 0; k < blockSize; k++) {
+            const float scale = a[row * blockSize + k];
+            for (int col = 0; col < blockSize; col++)
+                sum[col] += scale * b[k * blockSize + col];
+        }
+        std::ranges::copy(sum, product.begin() + row * blockSize);
+    }
+}
 
 template<Sample T>
 void filterPlane(const PlaneView<const T>& src, const PlaneView<T>& dst, int width, int height, const DCTFilterData& d) noexcept {
     const int peak = d.peak; // A local copy can't be aliased by sample stores.
-    const auto fromPlane = [](T sample) { return sample * normalization; };
-    const auto toPlane = [peak](float value) { return toSample<T>(value, peak); };
-    alignas(blockAlignment) Block block{};
+    const auto fromPlane = [](T sample) { return static_cast<float>(sample); };
+    const auto toPlane = [=](float value) -> T {
+        if constexpr (std::integral<T>)
+            return static_cast<T>(std::clamp(static_cast<int>(value + 0.5f), 0, peak));
+        else
+            return value;
+    };
+    Block block{};
+    Block rowsFiltered{};
     const PlaneView<float> blockRows{.samples = block, .stride = blockSize};
 
     for (int y = 0; y < height; y += blockSize) {
@@ -162,10 +137,9 @@ void filterPlane(const PlaneView<const T>& src, const PlaneView<T>& dst, int wid
                 }
             }
 
-            fftwf_execute_r2r(d.dct.get(), block.data(), block.data());
-            // GCC doesn't vectorize the two-range std::ranges::transform here.
-            std::transform(block.begin(), block.end(), d.factors.begin(), block.begin(), std::multiplies{});
-            fftwf_execute_r2r(d.idct.get(), block.data(), block.data());
+            // The kernel is symmetric: multiplying by it from the right filters the rows, from the left the columns.
+            multiply(block, d.kernel, rowsFiltered);
+            multiply(d.kernel, rowsFiltered, block);
 
             if (whole) {
                 for (int row = 0; row < blockSize; row++)
@@ -192,6 +166,7 @@ void filter(const VSFrame* src, VSFrame* dst, const DCTFilterData& d, const VSAP
     }
 }
 
+template<Sample T>
 const VSFrame* VS_CC dctFilterGetFrame(int n, int activationReason, void* instanceData, void**, VSFrameContext* frameCtx, VSCore* core,
                                        const VSAPI* vsapi) noexcept {
     const auto* d = static_cast<const DCTFilterData*>(instanceData);
@@ -206,7 +181,7 @@ const VSFrame* VS_CC dctFilterGetFrame(int n, int activationReason, void* instan
         constexpr std::array planes{0, 1, 2};
         VSFrame* dst = vsapi->newVideoFrame2(&d->vi->format, d->vi->width, d->vi->height, planeSrc.data(), planes.data(), src.get(), core);
 
-        d->filter(src.get(), dst, *d, vsapi);
+        filter<T>(src.get(), dst, *d, vsapi);
 
         return dst;
     }
@@ -243,8 +218,9 @@ std::array<bool, 3> selectPlanes(const VSMap* in, int numPlanes, const VSAPI* vs
     return process;
 }
 
-// The scale of each DCT coefficient: the product of its row and column factors.
-Block makeFactors(const VSMap* in, const VSAPI* vsapi) {
+// Along each dimension, the DCT, the scaling by factors and the IDCT collapse into one symmetric matrix:
+// the sum of each orthonormal DCT-II basis vector's outer product with itself, weighted by its factor.
+Block makeKernel(const VSMap* in, const VSAPI* vsapi) {
     if (vsapi->mapNumElements(in, "factors") != blockSize)
         throw std::runtime_error{"number of elements in factors must be 8"};
 
@@ -253,12 +229,21 @@ Block makeFactors(const VSMap* in, const VSAPI* vsapi) {
     if (std::ranges::any_of(factors, [](double factor) { return !(factor >= 0.0 && factor <= 1.0); }))
         throw std::runtime_error{"factor must be a floating-point number in [0.0, 1.0]"};
 
-    Block products{};
-    auto out = products.begin();
-    for (const double row : factors)
-        out = std::ranges::transform(factors, out, [row](double column) { return static_cast<float>(row * column); }).out;
+    const auto basis = [](int frequency, int sample) {
+        return std::sqrt((frequency == 0 ? 1.0 : 2.0) / blockSize) * std::cos(std::numbers::pi * (sample + 0.5) * frequency / blockSize);
+    };
 
-    return products;
+    Block kernel{};
+    for (int row = 0; row < blockSize; row++) {
+        for (int col = 0; col < blockSize; col++) {
+            double sum = 0.0;
+            for (int frequency = 0; frequency < blockSize; frequency++)
+                sum += factors[frequency] * basis(frequency, row) * basis(frequency, col);
+            kernel[row * blockSize + col] = static_cast<float>(sum);
+        }
+    }
+
+    return kernel;
 }
 
 void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) noexcept {
@@ -267,6 +252,7 @@ void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, con
 
         d->node = NodePtr{vsapi->mapGetNode(in, "clip", 0, nullptr), VSFree{vsapi}};
         const VSVideoInfo* vi = vsapi->getVideoInfo(d->node.get());
+        d->vi = vi;
 
         if (!vsh::isConstantVideoFormat(vi) ||
             (vi->format.sampleType == stInteger && vi->format.bitsPerSample > 16) ||
@@ -274,29 +260,24 @@ void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, con
             throw std::runtime_error{"only 8-16 bit integer and 32 bit float with constant format and dimensions supported"};
 
         d->process = selectPlanes(in, vi->format.numPlanes, vsapi);
-        d->factors = makeFactors(in, vsapi);
-        d->dct = makePlan(FFTW_REDFT10);
-        d->idct = makePlan(FFTW_REDFT01);
+        d->kernel = makeKernel(in, vsapi);
 
         if (vi->format.sampleType == stInteger)
             d->peak = (1 << vi->format.bitsPerSample) - 1;
 
-        switch (vi->format.bytesPerSample) {
-        case 1:
-            d->filter = filter<std::uint8_t>;
-            break;
-        case 2:
-            d->filter = filter<std::uint16_t>;
-            break;
-        default:
-            d->filter = filter<float>;
-            break;
-        }
-
-        d->vi = vi;
+        const VSFilterGetFrame getFrame = [vi] {
+            switch (vi->format.bytesPerSample) {
+            case 1:
+                return dctFilterGetFrame<std::uint8_t>;
+            case 2:
+                return dctFilterGetFrame<std::uint16_t>;
+            default:
+                return dctFilterGetFrame<float>;
+            }
+        }();
 
         const VSFilterDependency dependency{d->node.get(), rpStrictSpatial};
-        vsapi->createVideoFilter(out, "DCTFilter", vi, dctFilterGetFrame, dctFilterFree, fmParallel, &dependency, 1, d.release(), core);
+        vsapi->createVideoFilter(out, "DCTFilter", vi, getFrame, dctFilterFree, fmParallel, &dependency, 1, d.release(), core);
     } catch (const std::exception& error) {
         vsapi->mapSetError(out, ("DCTFilter: "s + error.what()).c_str());
     }
