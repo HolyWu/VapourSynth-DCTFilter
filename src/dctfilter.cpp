@@ -250,7 +250,7 @@ Block makeFactors(const VSMap* in, const VSAPI* vsapi) {
 
     const std::span<const double, blockSize> factors{vsapi->mapGetFloatArray(in, "factors", nullptr), blockSize};
 
-    if (std::ranges::any_of(factors, [](double factor) { return factor < 0.0 || factor > 1.0; }))
+    if (std::ranges::any_of(factors, [](double factor) { return !(factor >= 0.0 && factor <= 1.0); }))
         throw std::runtime_error{"factor must be a floating-point number in [0.0, 1.0]"};
 
     Block products{};
