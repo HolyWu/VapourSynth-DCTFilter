@@ -35,7 +35,6 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <utility>
 
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
@@ -48,9 +47,6 @@ namespace {
 
 constexpr int blockSize = 8;
 constexpr int blockArea = blockSize * blockSize;
-
-// Whole 16x16 luma blocks keep 2x subsampled chroma in whole blocks.
-constexpr int padMultiple = 2 * blockSize;
 
 // Undoes the gain of FFTW's unnormalized DCT-II/DCT-III round trip, 2 * blockSize per dimension.
 constexpr float normalization = 1.0f / (2 * blockSize * 2 * blockSize);
@@ -67,12 +63,10 @@ struct VSFree {
     const VSAPI* vsapi{};
 
     void operator()(VSNode* node) const noexcept { vsapi->freeNode(node); }
-    void operator()(VSMap* map) const noexcept { vsapi->freeMap(map); }
     void operator()(const VSFrame* frame) const noexcept { vsapi->freeFrame(frame); }
 };
 
 using NodePtr = std::unique_ptr<VSNode, VSFree>;
-using MapPtr = std::unique_ptr<VSMap, VSFree>;
 using FramePtr = std::unique_ptr<const VSFrame, VSFree>;
 
 // FFTW's planner isn't thread-safe.
@@ -103,6 +97,10 @@ struct PlaneView {
 
     std::span<T, blockSize> row(int x, int y) const noexcept {
         return samples.subspan(static_cast<std::size_t>(y * stride + x)).template first<blockSize>();
+    }
+
+    std::span<T> row(int x, int y, int count) const noexcept {
+        return samples.subspan(static_cast<std::size_t>(y * stride + x), static_cast<std::size_t>(count));
     }
 };
 
@@ -139,21 +137,43 @@ struct DCTFilterData {
 template<Sample T>
 void filterPlane(const PlaneView<const T>& src, const PlaneView<T>& dst, int width, int height, const DCTFilterData& d) noexcept {
     const int peak = d.peak; // A local copy can't be aliased by sample stores.
+    const auto fromPlane = [](T sample) { return sample * normalization; };
+    const auto toPlane = [peak](float value) { return toSample<T>(value, peak); };
     alignas(blockAlignment) Block block{};
     const PlaneView<float> blockRows{.samples = block, .stride = blockSize};
 
     for (int y = 0; y < height; y += blockSize) {
+        const int rows = std::min(blockSize, height - y);
+
         for (int x = 0; x < width; x += blockSize) {
-            for (int row = 0; row < blockSize; row++)
-                std::ranges::transform(src.row(x, y + row), blockRows.row(0, row).begin(), [](T sample) { return sample * normalization; });
+            const int cols = std::min(blockSize, width - x);
+            // Whole blocks keep their fixed-size rows, which vectorize far better.
+            const bool whole = rows == blockSize && cols == blockSize;
+
+            if (whole) {
+                for (int row = 0; row < blockSize; row++)
+                    std::ranges::transform(src.row(x, y + row), blockRows.row(0, row).begin(), fromPlane);
+            } else {
+                // A partial block at the right or bottom edge repeats the plane's last column or row.
+                for (int row = 0; row < blockSize; row++) {
+                    const auto blockRow = blockRows.row(0, row);
+                    std::ranges::transform(src.row(x, y + std::min(row, rows - 1), cols), blockRow.begin(), fromPlane);
+                    std::ranges::fill(blockRow.subspan(static_cast<std::size_t>(cols)), blockRow[cols - 1]);
+                }
+            }
 
             fftwf_execute_r2r(d.dct.get(), block.data(), block.data());
             // GCC doesn't vectorize the two-range std::ranges::transform here.
             std::transform(block.begin(), block.end(), d.factors.begin(), block.begin(), std::multiplies{});
             fftwf_execute_r2r(d.idct.get(), block.data(), block.data());
 
-            for (int row = 0; row < blockSize; row++)
-                std::ranges::transform(blockRows.row(0, row), dst.row(x, y + row).begin(), [peak](float value) { return toSample<T>(value, peak); });
+            if (whole) {
+                for (int row = 0; row < blockSize; row++)
+                    std::ranges::transform(blockRows.row(0, row), dst.row(x, y + row).begin(), toPlane);
+            } else {
+                for (int row = 0; row < rows; row++)
+                    std::ranges::transform(blockRows.row(0, row, cols), dst.row(x, y + row, cols).begin(), toPlane);
+            }
         }
     }
 }
@@ -170,13 +190,6 @@ void filter(const VSFrame* src, VSFrame* dst, const DCTFilterData& d, const VSAP
                         d);
         }
     }
-}
-
-NodePtr invoke(VSCore* core, const VSAPI* vsapi, const char* pluginID, const char* function, const VSMap* args) {
-    const MapPtr ret{vsapi->invoke(vsapi->getPluginByID(pluginID, core), function, args), VSFree{vsapi}};
-    if (const char* error = vsapi->mapGetError(ret.get()))
-        throw std::runtime_error{error};
-    return NodePtr{vsapi->mapGetNode(ret.get(), "clip", 0, nullptr), VSFree{vsapi}};
 }
 
 const VSFrame* VS_CC dctFilterGetFrame(int n, int activationReason, void* instanceData, void**, VSFrameContext* frameCtx, VSCore* core,
@@ -248,25 +261,6 @@ Block makeFactors(const VSMap* in, const VSAPI* vsapi) {
     return products;
 }
 
-NodePtr pad(NodePtr node, int width, int height, VSCore* core, const VSAPI* vsapi) {
-    const MapPtr args{vsapi->createMap(), VSFree{vsapi}};
-    vsapi->mapConsumeNode(args.get(), "clip", node.release(), maReplace);
-    vsapi->mapSetInt(args.get(), "width", width, maReplace);
-    vsapi->mapSetInt(args.get(), "height", height, maReplace);
-    vsapi->mapSetFloat(args.get(), "src_width", width, maReplace);
-    vsapi->mapSetFloat(args.get(), "src_height", height, maReplace);
-    return invoke(core, vsapi, VSH_RESIZE_PLUGIN_ID, "Point", args.get());
-}
-
-void unpad(VSMap* out, int padWidth, int padHeight, VSCore* core, const VSAPI* vsapi) {
-    const MapPtr args{vsapi->createMap(), VSFree{vsapi}};
-    vsapi->mapConsumeNode(args.get(), "clip", vsapi->mapGetNode(out, "clip", 0, nullptr), maReplace);
-    vsapi->clearMap(out);
-    vsapi->mapSetInt(args.get(), "right", padWidth, maReplace);
-    vsapi->mapSetInt(args.get(), "bottom", padHeight, maReplace);
-    vsapi->mapConsumeNode(out, "clip", invoke(core, vsapi, VSH_STD_PLUGIN_ID, "Crop", args.get()).release(), maReplace);
-}
-
 void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) noexcept {
     try {
         auto d = std::make_unique<DCTFilterData>();
@@ -299,22 +293,10 @@ void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, con
             break;
         }
 
-        const int padWidth = (padMultiple - vi->width % padMultiple) % padMultiple;
-        const int padHeight = (padMultiple - vi->height % padMultiple) % padMultiple;
-        const bool padded = padWidth || padHeight;
-
-        if (padded) {
-            d->node = pad(std::move(d->node), vi->width + padWidth, vi->height + padHeight, core, vsapi);
-            vi = vsapi->getVideoInfo(d->node.get());
-        }
-
         d->vi = vi;
 
         const VSFilterDependency dependency{d->node.get(), rpStrictSpatial};
         vsapi->createVideoFilter(out, "DCTFilter", vi, dctFilterGetFrame, dctFilterFree, fmParallel, &dependency, 1, d.release(), core);
-
-        if (padded)
-            unpad(out, padWidth, padHeight, core, vsapi);
     } catch (const std::exception& error) {
         vsapi->mapSetError(out, ("DCTFilter: "s + error.what()).c_str());
     }
