@@ -3,7 +3,7 @@ project('DCTFilter', 'cpp',
     license: 'MIT',
     license_files: 'LICENSE',
     meson_version: '>=1.6.0',
-    version: '3.2',
+    version: '4.0',
 )
 
 py = import('python').find_installation(pure: false)
