@@ -35,31 +35,19 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
+
+#include "dctfilter.h"
 
 using namespace std::string_literals;
 
 namespace {
 
-constexpr int blockSize = 8;
-constexpr int blockArea = blockSize * blockSize;
-
-using Block = std::array<float, blockArea>;
-
 template<typename T>
 concept Sample = std::same_as<T, std::uint8_t> || std::same_as<T, std::uint16_t> || std::same_as<T, float>;
-
-struct VSFree {
-    const VSAPI* vsapi{};
-
-    void operator()(VSNode* node) const noexcept { vsapi->freeNode(node); }
-    void operator()(const VSFrame* frame) const noexcept { vsapi->freeFrame(frame); }
-};
-
-using NodePtr = std::unique_ptr<VSNode, VSFree>;
-using FramePtr = std::unique_ptr<const VSFrame, VSFree>;
 
 template<typename T> requires Sample<std::remove_const_t<T>>
 struct PlaneView {
@@ -253,14 +241,21 @@ void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, con
         d->node = NodePtr{vsapi->mapGetNode(in, "clip", 0, nullptr), VSFree{vsapi}};
         const VSVideoInfo* vi = vsapi->getVideoInfo(d->node.get());
         d->vi = vi;
+        const bool gpu = vsapi->getNodeResidency(d->node.get()) == nrGPU;
 
         if (!vsh::isConstantVideoFormat(vi) ||
             (vi->format.sampleType == stInteger && vi->format.bitsPerSample > 16) ||
-            (vi->format.sampleType == stFloat && vi->format.bitsPerSample != 32))
-            throw std::runtime_error{"only 8-16 bit integer and 32 bit float with constant format and dimensions supported"};
+            (vi->format.sampleType == stFloat && vi->format.bitsPerSample != 32 && !gpu))
+            throw std::runtime_error{gpu ? "only 8-16 bit integer and 16/32 bit float with constant format and dimensions supported"
+                                         : "only 8-16 bit integer and 32 bit float with constant format and dimensions supported"};
 
         d->process = selectPlanes(in, vi->format.numPlanes, vsapi);
         d->kernel = makeKernel(in, vsapi);
+
+        if (gpu) {
+            createVulkanFilter(std::move(d->node), d->process, d->kernel, out, core, vsapi);
+            return;
+        }
 
         if (vi->format.sampleType == stInteger)
             d->peak = (1 << vi->format.bitsPerSample) - 1;
@@ -294,5 +289,5 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                          0,
                          plugin);
 
-    vspapi->registerFunction("DCTFilter", "clip:vnode;factors:float[];planes:int[]:opt;", "clip:vnode;", dctFilterCreate, nullptr, plugin);
+    vspapi->registerFunction("DCTFilter", "clip:vnode:all;factors:float[];planes:int[]:opt;", "clip:vnode:all;", dctFilterCreate, nullptr, plugin);
 }
