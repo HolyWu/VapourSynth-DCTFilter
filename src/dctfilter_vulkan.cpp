@@ -25,16 +25,9 @@ constexpr int errorSize = 1024;
 constexpr std::string_view shaderBody = R"glsl(
 layout(local_size_x = GROUP_SIZE) in;
 
-#if BYTES == 1
-#define PACK_T uvec2
-#elif BYTES == 2
-#define PACK_T uvec4
-#else
-#define PACK_T vec4
-#endif
-
-layout(set = 0, binding = 0, std430) readonly buffer Src { PACK_T src[]; };
-layout(set = 0, binding = 1, std430) writeonly buffer Dst { PACK_T dst[]; };
+// An element is a block row. Strides are multiples of 32 bytes, so it is aligned and fits in the row even when the block is partial.
+layout(set = 0, binding = 0, std430) readonly buffer Src { STORE4 src[][2]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { STORE4 dst[][2]; };
 
 layout(push_constant, std430) uniform Push {
     int width;
@@ -42,59 +35,24 @@ layout(push_constant, std430) uniform Push {
     uint stride;
 } pc;
 
-// Strides are multiples of 32 bytes, so a block row is vector aligned and fits in the row even when the block is partial.
 void loadRow(uint index, out S1 samples[8]) {
-#if BYTES == 1
-    const uvec2 words = src[index / 8];
-    [[unroll]] for (int i = 0; i < 8; i++)
-        samples[i] = S1(bitfieldExtract(words[i / 4], 8 * (i % 4), 8));
-#elif BYTES == 2
-    const uvec4 words = src[index / 8];
-    [[unroll]] for (int i = 0; i < 4; i++) {
-#ifdef FLOAT_SAMPLES
-        const V2 pair = UNPACK2(words[i]);
-#else
-        const V2 pair = V2(words[i] & 0xFFFFu, words[i] >> 16);
-#endif
-        samples[2 * i] = pair.x;
-        samples[2 * i + 1] = pair.y;
-    }
-#else
-    const vec4 low = src[index / 4];
-    const vec4 high = src[index / 4 + 1];
+    const V4 low = V4(src[index / 8][0]);
+    const V4 high = V4(src[index / 8][1]);
     [[unroll]] for (int i = 0; i < 4; i++) {
         samples[i] = low[i];
         samples[i + 4] = high[i];
     }
-#endif
 }
 
-#ifndef FLOAT_SAMPLES
-uint quantize(S1 value) {
-    return uint(clamp(int(value + 0.5), 0, PEAK));
-}
+#ifdef PEAK
+#define QUANTIZE(values) clamp(ivec4(values + 0.5), 0, PEAK)
+#else
+#define QUANTIZE(values) (values)
 #endif
 
 void storeRow(uint index, V2 pairs[4]) {
-#if BYTES == 1
-    uvec2 words;
-    [[unroll]] for (int i = 0; i < 2; i++)
-        words[i] = quantize(pairs[2 * i].x) | quantize(pairs[2 * i].y) << 8 | quantize(pairs[2 * i + 1].x) << 16 | quantize(pairs[2 * i + 1].y) << 24;
-    dst[index / 8] = words;
-#elif BYTES == 2
-    uvec4 words;
-    [[unroll]] for (int i = 0; i < 4; i++) {
-#ifdef FLOAT_SAMPLES
-        words[i] = PACK2(pairs[i]);
-#else
-        words[i] = quantize(pairs[i].x) | quantize(pairs[i].y) << 16;
-#endif
-    }
-    dst[index / 8] = words;
-#else
-    dst[index / 4] = vec4(pairs[0], pairs[1]);
-    dst[index / 4 + 1] = vec4(pairs[2], pairs[3]);
-#endif
+    dst[index / 8][0] = STORE4(QUANTIZE(V4(pairs[0], pairs[1])));
+    dst[index / 8][1] = STORE4(QUANTIZE(V4(pairs[2], pairs[3])));
 }
 
 void main() {
@@ -150,6 +108,7 @@ struct ShaderFree {
 
 struct VulkanData {
     NodePtr node;
+    const VSVideoInfo* vi{};
     std::vector<int> planes;
     const VSVULKANAPI* vkapi{};
     const VSVulkanFunctions* vk{};
@@ -189,19 +148,22 @@ std::string glslFloat(float value) {
 }
 
 std::string shaderSource(const VSVideoFormat& format, const Block& kernel, bool halfMath) {
-    std::string source = "#version 460\n#extension GL_EXT_control_flow_attributes : require\n";
+    std::string source = "#version 460\n#extension GL_EXT_control_flow_attributes : require\n"
+                         "#extension GL_EXT_shader_8bit_storage : require\n#extension GL_EXT_shader_16bit_storage : require\n"
+                         "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require\n"
+                         "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require\n";
     if (halfMath)
         source += "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n";
 
     source += "#define GROUP_SIZE " + std::to_string(groupSize) + "\n";
-    source += "#define BYTES " + std::to_string(format.bytesPerSample) + "\n";
+    source += format.bytesPerSample == 1       ? "#define STORE4 u8vec4\n"
+              : format.bytesPerSample == 4     ? "#define STORE4 vec4\n"
+              : format.sampleType == stInteger ? "#define STORE4 u16vec4\n"
+                                               : "#define STORE4 f16vec4\n";
 
     if (format.sampleType == stInteger)
         source += "#define PEAK " + std::to_string((1 << format.bitsPerSample) - 1) + "\n";
-    else
-        source += "#define FLOAT_SAMPLES\n";
-    source += halfMath ? "#define S1 float16_t\n#define V2 f16vec2\n#define UNPACK2 unpackFloat2x16\n#define PACK2 packFloat2x16\n"
-                       : "#define S1 float\n#define V2 vec2\n#define UNPACK2 unpackHalf2x16\n#define PACK2 packHalf2x16\n";
+    source += halfMath ? "#define S1 float16_t\n#define V2 f16vec2\n#define V4 f16vec4\n" : "#define S1 float\n#define V2 vec2\n#define V4 vec4\n";
 
     source += "const S1 kernel[] = S1[](";
     for (std::size_t i = 0; i < kernel.size(); i++)
@@ -248,7 +210,7 @@ void recordPlane(const VulkanData& d, VkCommandBuffer cmd, const VSFrame* src, c
 
     const Push push{.width = vsapi->getFrameWidth(src, plane),
                     .height = vsapi->getFrameHeight(src, plane),
-                    .stride = static_cast<std::uint32_t>(vsapi->getStride(src, plane) / vsapi->getVideoFrameFormat(src)->bytesPerSample)};
+                    .stride = static_cast<std::uint32_t>(vsapi->getStride(src, plane) / d.vi->format.bytesPerSample)};
     const VkPushConstantsInfo pushInfo{.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO,
                                        .layout = d.pipelineLayout,
                                        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -278,9 +240,9 @@ const VSFrame* VS_CC vulkanGetFrame(int n, int activationReason, void* instanceD
             }
         }
 
-        const VSVideoFormat* format = vsapi->getVideoFrameFormat(src.get());
-        const int width = vsapi->getFrameWidth(src.get(), 0);
-        const int height = vsapi->getFrameHeight(src.get(), 0);
+        const VSVideoFormat* format = &d->vi->format;
+        const int width = d->vi->width;
+        const int height = d->vi->height;
 
         // Unfiltered planes are shared. newVideoFrame2 takes the residency from them, so a frame of only new planes needs newGPUVideoFrame.
         std::array planeSrc{src.get(), src.get(), src.get()};
@@ -322,20 +284,18 @@ const VSFrame* VS_CC vulkanGetFrame(int n, int activationReason, void* instanceD
 }
 
 void VS_CC vulkanFree(void* instanceData, VSCore*, const VSAPI*) noexcept {
-    delete static_cast<VulkanData*>(instanceData);
+    const std::unique_ptr<VulkanData> d{static_cast<VulkanData*>(instanceData)};
 }
 
 } // namespace
 
-void createVulkanFilter(NodePtr node, const std::array<bool, 3>& process, const Block& kernel, VSMap* out, VSCore* core, const VSAPI* vsapi) {
+void createVulkanFilter(NodePtr node, std::vector<int> planes, const Block& kernel, VSMap* out, VSCore* core, const VSAPI* vsapi) {
     const VSVideoInfo* vi = vsapi->getVideoInfo(node.get());
 
     auto d = std::make_unique<VulkanData>();
     d->node = std::move(node);
-    for (int plane = 0; plane < vi->format.numPlanes; plane++) {
-        if (process.at(plane))
-            d->planes.push_back(plane);
-    }
+    d->vi = vi;
+    d->planes = std::move(planes);
     d->vkapi = vsapi->getVulkanAPI();
 
     std::array<char, errorSize> error{};
@@ -407,7 +367,6 @@ void createVulkanFilter(NodePtr node, const std::array<bool, 3>& process, const 
     if (!d->pool)
         throw std::runtime_error{error.data()};
 
-    const std::array deps{VSFilterDependency{d->node.get(), rpStrictSpatial}};
-    vsapi->createVideoFilterEx(
-        out, "DCTFilter", vi, vulkanGetFrame, vulkanFree, fmParallel, ffGPUOutput, deps.data(), static_cast<int>(deps.size()), d.release(), core);
+    const VSFilterDependency dependency{d->node.get(), rpStrictSpatial};
+    vsapi->createVideoFilterEx(out, "DCTFilter", vi, vulkanGetFrame, vulkanFree, fmParallel, ffGPUOutput, &dependency, 1, d.release(), core);
 }

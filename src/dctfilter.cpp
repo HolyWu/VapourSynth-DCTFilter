@@ -36,6 +36,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
@@ -73,7 +74,7 @@ PlaneView<T> viewPlane(Byte* data, std::ptrdiff_t byteStride, int height) noexce
 struct DCTFilterData {
     NodePtr node;
     const VSVideoInfo* vi{};
-    std::array<bool, 3> process{};
+    std::vector<int> planes;
     Block kernel{};
     int peak{};
 };
@@ -142,15 +143,13 @@ void filterPlane(const PlaneView<const T>& src, const PlaneView<T>& dst, int wid
 
 template<Sample T>
 void filter(const VSFrame* src, VSFrame* dst, const DCTFilterData& d, const VSAPI* vsapi) noexcept {
-    for (int plane = 0; plane < d.vi->format.numPlanes; plane++) {
-        if (d.process.at(plane)) {
-            const int height = vsapi->getFrameHeight(src, plane);
-            filterPlane(viewPlane<const T>(vsapi->getReadPtr(src, plane), vsapi->getStride(src, plane), height),
-                        viewPlane<T>(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), height),
-                        vsapi->getFrameWidth(src, plane),
-                        height,
-                        d);
-        }
+    for (const int plane : d.planes) {
+        const int height = vsapi->getFrameHeight(src, plane);
+        filterPlane(viewPlane<const T>(vsapi->getReadPtr(src, plane), vsapi->getStride(src, plane), height),
+                    viewPlane<T>(vsapi->getWritePtr(dst, plane), vsapi->getStride(dst, plane), height),
+                    vsapi->getFrameWidth(src, plane),
+                    height,
+                    d);
     }
 }
 
@@ -165,9 +164,11 @@ const VSFrame* VS_CC dctFilterGetFrame(int n, int activationReason, void* instan
         break;
     case arAllFramesReady: {
         const FramePtr src{vsapi->getFrameFilter(n, d->node.get(), frameCtx), VSFree{vsapi}};
-        std::array planeSrc{d->process.at(0) ? nullptr : src.get(), d->process.at(1) ? nullptr : src.get(), d->process.at(2) ? nullptr : src.get()};
-        constexpr std::array planes{0, 1, 2};
-        VSFrame* dst = vsapi->newVideoFrame2(&d->vi->format, d->vi->width, d->vi->height, planeSrc.data(), planes.data(), src.get(), core);
+        std::array planeSrc{src.get(), src.get(), src.get()};
+        for (const int plane : d->planes)
+            planeSrc.at(plane) = nullptr;
+        constexpr std::array planeIndices{0, 1, 2};
+        VSFrame* dst = vsapi->newVideoFrame2(&d->vi->format, d->vi->width, d->vi->height, planeSrc.data(), planeIndices.data(), src.get(), core);
 
         filter<T>(src.get(), dst, *d, vsapi);
 
@@ -185,7 +186,7 @@ void VS_CC dctFilterFree(void* instanceData, VSCore*, const VSAPI*) noexcept {
     const std::unique_ptr<DCTFilterData> d{static_cast<DCTFilterData*>(instanceData)};
 }
 
-std::array<bool, 3> selectPlanes(const VSMap* in, int numPlanes, const VSAPI* vsapi) {
+std::vector<int> selectPlanes(const VSMap* in, int numPlanes, const VSAPI* vsapi) {
     const int numPlaneArgs = vsapi->mapNumElements(in, "planes");
 
     std::array<bool, 3> process{};
@@ -203,7 +204,12 @@ std::array<bool, 3> selectPlanes(const VSMap* in, int numPlanes, const VSAPI* vs
         process.at(plane) = true;
     }
 
-    return process;
+    std::vector<int> planes;
+    for (int plane = 0; plane < numPlanes; plane++) {
+        if (process.at(plane))
+            planes.push_back(plane);
+    }
+    return planes;
 }
 
 // Along each dimension, the DCT, the scaling by factors and the IDCT collapse into one symmetric matrix:
@@ -236,12 +242,9 @@ Block makeKernel(const VSMap* in, const VSAPI* vsapi) {
 
 void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) noexcept {
     try {
-        auto d = std::make_unique<DCTFilterData>();
-
-        d->node = NodePtr{vsapi->mapGetNode(in, "clip", 0, nullptr), VSFree{vsapi}};
-        const VSVideoInfo* vi = vsapi->getVideoInfo(d->node.get());
-        d->vi = vi;
-        const bool gpu = vsapi->getNodeResidency(d->node.get()) == nrGPU;
+        NodePtr node{vsapi->mapGetNode(in, "clip", 0, nullptr), VSFree{vsapi}};
+        const VSVideoInfo* vi = vsapi->getVideoInfo(node.get());
+        const bool gpu = vsapi->getNodeResidency(node.get()) == nrGPU;
 
         if (!vsh::isConstantVideoFormat(vi) ||
             (vi->format.sampleType == stInteger && vi->format.bitsPerSample > 16) ||
@@ -249,27 +252,20 @@ void VS_CC dctFilterCreate(const VSMap* in, VSMap* out, void*, VSCore* core, con
             throw std::runtime_error{gpu ? "only 8-16 bit integer and 16/32 bit float with constant format and dimensions supported"
                                          : "only 8-16 bit integer and 32 bit float with constant format and dimensions supported"};
 
-        d->process = selectPlanes(in, vi->format.numPlanes, vsapi);
-        d->kernel = makeKernel(in, vsapi);
+        std::vector<int> planes = selectPlanes(in, vi->format.numPlanes, vsapi);
+        const Block kernel = makeKernel(in, vsapi);
 
         if (gpu) {
-            createVulkanFilter(std::move(d->node), d->process, d->kernel, out, core, vsapi);
+            createVulkanFilter(std::move(node), std::move(planes), kernel, out, core, vsapi);
             return;
         }
 
-        if (vi->format.sampleType == stInteger)
-            d->peak = (1 << vi->format.bitsPerSample) - 1;
+        const int peak = vi->format.sampleType == stInteger ? (1 << vi->format.bitsPerSample) - 1 : 0;
+        auto d = std::make_unique<DCTFilterData>(DCTFilterData{.node = std::move(node), .vi = vi, .planes = std::move(planes), .kernel = kernel, .peak = peak});
 
-        const VSFilterGetFrame getFrame = [vi] {
-            switch (vi->format.bytesPerSample) {
-            case 1:
-                return dctFilterGetFrame<std::uint8_t>;
-            case 2:
-                return dctFilterGetFrame<std::uint16_t>;
-            default:
-                return dctFilterGetFrame<float>;
-            }
-        }();
+        const VSFilterGetFrame getFrame = vi->format.bytesPerSample == 1   ? dctFilterGetFrame<std::uint8_t>
+                                          : vi->format.bytesPerSample == 2 ? dctFilterGetFrame<std::uint16_t>
+                                                                           : dctFilterGetFrame<float>;
 
         const VSFilterDependency dependency{d->node.get(), rpStrictSpatial};
         vsapi->createVideoFilter(out, "DCTFilter", vi, getFrame, dctFilterFree, fmParallel, &dependency, 1, d.release(), core);

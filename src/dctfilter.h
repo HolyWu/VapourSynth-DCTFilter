@@ -3,13 +3,13 @@
 
 #include <array>
 #include <memory>
+#include <vector>
 
 #include <VapourSynth4.h>
 
 constexpr int blockSize = 8;
-constexpr int blockArea = blockSize * blockSize;
 
-using Block = std::array<float, blockArea>;
+using Block = std::array<float, blockSize * blockSize>;
 
 struct VSFree {
     const VSAPI* vsapi{};
@@ -21,6 +21,6 @@ struct VSFree {
 using NodePtr = std::unique_ptr<VSNode, VSFree>;
 using FramePtr = std::unique_ptr<const VSFrame, VSFree>;
 
-void createVulkanFilter(NodePtr node, const std::array<bool, 3>& process, const Block& kernel, VSMap* out, VSCore* core, const VSAPI* vsapi);
+void createVulkanFilter(NodePtr node, std::vector<int> planes, const Block& kernel, VSMap* out, VSCore* core, const VSAPI* vsapi);
 
 #endif // DCTFILTER_DCTFILTER_H
